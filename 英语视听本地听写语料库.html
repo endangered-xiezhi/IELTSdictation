@@ -755,11 +755,38 @@
     }
     .hidden { display: none !important; }
 
+    #printArea {
+      display: none;
+    }
+
     @media (max-width: 860px) {
       .app { grid-template-columns: 1fr; }
       .sidebar { height: auto; position: static; border-right: none; border-bottom: 1px solid var(--border); }
       .main { padding: 16px; }
       .review-kpis { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    @media print {
+      @page { margin: 14mm; size: A4; }
+      body { background: #fff !important; color: #111 !important; }
+      .app, .modal-backdrop { display: none !important; }
+      #printArea {
+        display: block !important;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+        color: #111;
+      }
+      .print-header { border-bottom: 2px solid #2563eb; padding-bottom: 8px; margin-bottom: 14px; }
+      .print-header h1 { margin: 0 0 4px; font-size: 18pt; }
+      .print-meta { font-size: 9.5pt; color: #555; }
+      .print-section-title { font-size: 13pt; font-weight: 700; margin: 14px 0 8px; color: #1d4ed8; }
+      .print-table { width: 100%; border-collapse: collapse; font-size: 10pt; }
+      .print-table th, .print-table td { border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; vertical-align: top; }
+      .print-table th { background: #f3f4f6 !important; font-weight: 700; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      .print-table tr { break-inside: avoid; }
+      .print-word { font-family: ui-monospace, Menlo, monospace; font-weight: 700; font-size: 11pt; }
+      .print-wrong { color: #dc2626; text-decoration: line-through; font-family: ui-monospace, Menlo, monospace; }
+      .print-quiz-page { page-break-before: always; break-before: page; }
+      .print-quiz-item { padding: 7px 0; border-bottom: 1px dashed #d1d5db; font-size: 10.5pt; break-inside: avoid; }
     }
   </style>
 </head>
@@ -794,7 +821,11 @@
 
       <div class="sidebar-actions">
         <button class="btn-secondary" id="openImportBtn">＋ 导入新词（Unit / Practice 9-10）</button>
-        <button class="btn-secondary" id="exportMistakesBtn">⬇ 导出错题复盘报告 (.txt)</button>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+          <button class="btn-secondary" id="exportPdfBtn" title="调用系统打印并存为适合阅读的 A4 PDF">🖨 导出 PDF</button>
+          <button class="btn-secondary" id="exportMobileBtn" title="生成轻量级手机复盘微网页，发到手机直接听音翻卡">📱 手机复盘页</button>
+        </div>
+        <button class="btn-secondary" id="exportMistakesBtn">📄 导出 Markdown 清单 (.md)</button>
       </div>
     </aside>
 
@@ -967,6 +998,8 @@
             <button class="speak-btn" style="padding:8px 16px; font-size:13px;" id="revDrillHighRiskBtn">🔥 打字专攻高危错题</button>
             <button class="btn-secondary" id="revPaperMistakesBtn">📝 错题纸笔连播</button>
             <button class="btn-secondary" id="revFlashBtn">🃏 考前翻卡过眼</button>
+            <button class="btn-secondary" id="revExportPdfBtn">🖨 导出 PDF</button>
+            <button class="btn-secondary" id="revExportMobileBtn">📱 手机复盘页</button>
           </div>
         </div>
 
@@ -1077,6 +1110,9 @@
       </section>
     </main>
   </div>
+
+  <!-- Print Container -->
+  <div id="printArea"></div>
 
   <!-- Import Modal -->
   <div class="modal-backdrop" id="importModal">
@@ -3000,37 +3036,318 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       saveState();
     };
 
-    // Export Mistakes Report
-    document.getElementById("exportMistakesBtn").onclick = () => {
-      const entries = Object.values(state.mistakes).sort((a, b) => (b.count || 1) - (a.count || 1));
+    function getSortedMistakesForExport() {
+      const entries = Object.values(state.mistakes).sort(
+        (a, b) => ((a.streak || 0) - (b.streak || 0)) || ((b.count || 1) - (a.count || 1))
+      );
       const archived = Object.values(state.masteredArchive || {});
+      return { entries, archived };
+    }
+
+    function exportMistakesPdf() {
+      const { entries, archived } = getSortedMistakesForExport();
+      if (!entries.length && !archived.length) {
+        alert("错题本目前为空，先去听写几题再来导出 PDF 吧！");
+        return;
+      }
+      const printEl = document.getElementById("printArea");
+      const nowStr = new Date().toLocaleString();
+
+      const rowsHtml = (entries.length ? entries : archived).map((e, i) => `
+        <tr>
+          <td style="width:32px; text-align:center;">${i + 1}</td>
+          <td>
+            <div class="print-word">${escapeHtml(e.w)}</div>
+            ${e.p ? `<div style="font-size:9pt; color:#666;">/${escapeHtml(e.p)}/</div>` : ""}
+          </td>
+          <td>${escapeHtml(e.zh || "-")}</td>
+          <td>
+            <div><strong>${escapeHtml(e.reason || "拼写偏差")}</strong>（错 ${e.count || 1} 次 · 巩固 ${e.streak || 0}/2）</div>
+            ${e.lastWrongInput ? `<div>上次错拼：<span class="print-wrong">${escapeHtml(e.lastWrongInput)}</span></div>` : ""}
+            ${e.tip ? `<div style="color:#b45309;">提示：${escapeHtml(e.tip)}</div>` : ""}
+            ${e.note ? `<div style="color:#1d4ed8;">笔记：${escapeHtml(e.note)}</div>` : ""}
+          </td>
+        </tr>
+      `).join("");
+
+      const quizItems = (entries.length ? entries : archived).map((e, i) => {
+        const mask = e.w.trim().split(/\s+/).map(w => w[0] + "_".repeat(Math.max(2, Math.min(8, w.length - 1)))).join(" ");
+        return `
+          <div class="print-quiz-item">
+            <strong>${i + 1}.</strong> ______________________________
+            <span style="color:#444;">（${escapeHtml(e.zh || "听写词条")}</span>
+            <span style="color:#888; font-family:ui-monospace,monospace; font-size:9pt;"> · 首字母提示: ${escapeHtml(mask)}</span><span style="color:#444;">）</span>
+          </div>
+        `;
+      }).join("");
+
+      printEl.innerHTML = `
+        <div class="print-header">
+          <h1>英语视听与听写 · 错题复盘手册</h1>
+          <div class="print-meta">生成时间：${escapeHtml(nowStr)} ｜ 待消灭错题：${entries.length} 个 ｜ 已出师归档：${archived.length} 个 ｜ 提示：打印窗口左下角选「存储为 PDF」</div>
+        </div>
+        <div class="print-section-title">一、错题诊断精析表（背诵 & 对比记忆）</div>
+        <table class="print-table">
+          <thead>
+            <tr>
+              <th style="width:32px;">#</th>
+              <th style="width:28%;">标准拼写 & 音标</th>
+              <th style="width:24%;">中文释义</th>
+              <th>错因诊断 / 上次错拼 / 笔记</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+        <div class="print-quiz-page">
+          <div class="print-header">
+            <h1>第二天纸笔自测卷（遮盖默写版）</h1>
+            <div class="print-meta">对着中文与首字母提示在横线上写出完整英文，写完翻回上一页红笔批改</div>
+          </div>
+          ${quizItems}
+        </div>
+      `;
+
+      window.print();
+    }
+
+    function buildMobileReviewHtml(entries, archived) {
+      const list = entries.length ? entries : archived;
+      const payload = list.map((e, idx) => ({
+        id: idx + 1,
+        w: e.w,
+        zh: e.zh || "",
+        p: e.p || "",
+        tts: e.tts || "",
+        tip: e.tip || "",
+        note: e.note || "",
+        reason: e.reason || "拼写偏差",
+        lastWrong: e.lastWrongInput || "",
+        count: e.count || 1,
+        streak: e.streak || 0
+      }));
+      const safeJson = JSON.stringify(payload).replace(/</g, "\\u003c");
+      const dateTag = new Date().toLocaleDateString("zh-CN");
+
+      return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>手机错题随身复盘 (${escapeHtml(dateTag)})</title>
+  <style>
+    :root { --bg:#f5f7fb; --card:#fff; --text:#182032; --muted:#64748b; --line:#e2e8f0; --blue:#2563eb; --red:#dc2626; --green:#16a34a; --amber:#d97706; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#0f172a; --card:#1e293b; --text:#f1f5f9; --muted:#94a3b8; --line:#334155; --blue:#60a5fa; --red:#f87171; --green:#4ade80; --amber:#fbbf24; }
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; background:var(--bg); color:var(--text); padding-bottom:36px; }
+    .hdr { position:sticky; top:0; z-index:10; background:var(--card); border-bottom:1px solid var(--line); padding:12px 14px; }
+    .hdr-top { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; }
+    .hdr h1 { font-size:16px; margin:0; }
+    .stats { font-size:12px; color:var(--muted); }
+    .bar { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+    .pill { border:1px solid var(--line); background:transparent; color:var(--text); border-radius:999px; padding:6px 12px; font-size:12.5px; font-weight:600; cursor:pointer; }
+    .pill.on { background:var(--blue); border-color:var(--blue); color:#fff; }
+    .wrap { max-width:560px; margin:12px auto; padding:0 12px; display:flex; flex-direction:column; gap:10px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px 16px; }
+    .card.done { opacity:0.6; border-color:var(--green); }
+    .row1 { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }
+    .word { font-size:21px; font-weight:800; font-family:ui-monospace,Menlo,monospace; word-break:break-word; }
+    .word.masked { color:var(--blue); letter-spacing:1px; }
+    .ipa { font-size:13px; color:var(--muted); margin-top:2px; }
+    .zh { font-size:15px; font-weight:600; margin-top:6px; }
+    .meta { margin-top:8px; font-size:12.5px; color:var(--muted); display:flex; flex-direction:column; gap:3px; }
+    .tag { display:inline-block; font-size:11px; padding:2px 8px; border-radius:999px; background:rgba(220,38,38,0.12); color:var(--red); font-weight:600; }
+    .wrong { color:var(--red); text-decoration:line-through; font-family:ui-monospace,monospace; }
+    .tip { color:var(--amber); }
+    .note { color:var(--blue); }
+    .btns { display:flex; gap:8px; margin-top:12px; }
+    .btn { flex:1; min-height:40px; border-radius:10px; border:1px solid var(--line); background:transparent; color:var(--text); font-size:13.5px; font-weight:600; cursor:pointer; }
+    .btn.primary { background:var(--blue); border-color:var(--blue); color:#fff; }
+    .btn.ok { background:rgba(22,163,74,0.15); border-color:var(--green); color:var(--green); }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="hdr-top">
+      <div>
+        <h1>📱 错题随身复盘 (${escapeHtml(dateTag)})</h1>
+        <div class="stats" id="statLine">加载中...</div>
+      </div>
+      <select id="accentSel" class="pill">
+        <option value="1">🇬🇧 英音</option>
+        <option value="2">🇺🇸 美音</option>
+      </select>
+    </div>
+    <div class="bar">
+      <button class="pill on" id="maskBtn">🫣 遮住英文自测</button>
+      <button class="pill on" data-f="all">全部</button>
+      <button class="pill" data-f="todo">未打卡</button>
+      <button class="pill" data-f="high">仅高危</button>
+    </div>
+  </div>
+  <div class="wrap" id="list"></div>
+  <script>
+    const DATA = ${safeJson};
+    const KEY = "mobile_review_done_v1_" + DATA.length;
+    let doneSet = new Set();
+    try { doneSet = new Set(JSON.parse(localStorage.getItem(KEY) || "[]")); } catch(e) {}
+    let maskOn = true, filter = "all", revealed = new Set(), audioEl = null;
+
+    function speakItem(item) {
+      if (audioEl) { try { audioEl.pause(); } catch(e){} }
+      if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch(e){} }
+      const t = (item.tts || item.w).replace(/\\(.*?\\)/g,"").replace(/\\bsth\\./gi,"something").replace(/\\bsb\\./gi,"somebody");
+      const type = document.getElementById("accentSel").value || "1";
+      if (navigator.onLine !== false) {
+        const a = new Audio("https://dict.youdao.com/dictvoice?audio=" + encodeURIComponent(t) + "&type=" + type);
+        audioEl = a;
+        a.play().catch(() => speakFallback(t, type));
+        a.onerror = () => speakFallback(t, type);
+      } else {
+        speakFallback(t, type);
+      }
+    }
+
+    function speakFallback(t, type) {
+      if (!("speechSynthesis" in window)) return;
+      const u = new SpeechSynthesisUtterance(t);
+      u.lang = type === "1" ? "en-GB" : "en-US";
+      window.speechSynthesis.speak(u);
+    }
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
+    }
+
+    function maskWord(w) {
+      return w.trim().split(/\\s+/).map(x => x[0] + "_".repeat(Math.max(2, x.length - 1))).join(" ");
+    }
+
+    function render() {
+      const listEl = document.getElementById("list");
+      listEl.innerHTML = "";
+      let items = DATA.filter(x => {
+        if (filter === "todo") return !doneSet.has(x.w);
+        if (filter === "high") return x.streak === 0;
+        return true;
+      });
+      document.getElementById("statLine").textContent = "共 " + DATA.length + " 词 · 本机已打卡 " + doneSet.size + " 词";
+      if (!items.length) {
+        listEl.innerHTML = '<div class="card" style="text-align:center;color:var(--muted);">🎉 当前筛选已全部复盘完毕！</div>';
+        return;
+      }
+      items.forEach(item => {
+        const isDone = doneSet.has(item.w);
+        const showPlain = !maskOn || revealed.has(item.w);
+        const div = document.createElement("div");
+        div.className = "card" + (isDone ? " done" : "");
+        div.innerHTML =
+          '<div class="row1">' +
+            '<div style="flex:1">' +
+              '<div class="word ' + (showPlain ? "" : "masked") + '">' + item.id + ". " + esc(showPlain ? item.w : maskWord(item.w)) + '</div>' +
+              (item.p ? '<div class="ipa">/' + esc(item.p) + '/</div>' : '') +
+            '</div>' +
+            '<span class="tag">' + esc(item.reason) + ' · 错' + item.count + '次</span>' +
+          '</div>' +
+          '<div class="zh">' + esc(item.zh || "暂无释义") + '</div>' +
+          '<div class="meta">' +
+            (showPlain && item.lastWrong ? '<div>上次错拼：<span class="wrong">' + esc(item.lastWrong) + '</span></div>' : '') +
+            (item.tip ? '<div class="tip">💡 ' + esc(item.tip) + '</div>' : '') +
+            (item.note ? '<div class="note">📝 ' + esc(item.note) + '</div>' : '') +
+          '</div>' +
+          '<div class="btns">' +
+            '<button class="btn primary spk">🔊 发音</button>' +
+            (maskOn ? '<button class="btn rev">' + (revealed.has(item.w) ? '🫣 遮住' : '👁 看答案') + '</button>' : '') +
+            '<button class="btn ' + (isDone ? 'ok' : '') + ' dn">' + (isDone ? '✓ 已复盘' : '✅ 记住了') + '</button>' +
+          '</div>';
+        div.querySelector(".spk").onclick = () => speakItem(item);
+        const revBtn = div.querySelector(".rev");
+        if (revBtn) revBtn.onclick = () => {
+          if (revealed.has(item.w)) revealed.delete(item.w); else revealed.add(item.w);
+          render();
+        };
+        div.querySelector(".dn").onclick = () => {
+          if (doneSet.has(item.w)) doneSet.delete(item.w); else doneSet.add(item.w);
+          try { localStorage.setItem(KEY, JSON.stringify([...doneSet])); } catch(e){}
+          render();
+        };
+        listEl.appendChild(div);
+      });
+    }
+
+    document.getElementById("maskBtn").onclick = function() {
+      maskOn = !maskOn;
+      this.classList.toggle("on", maskOn);
+      render();
+    };
+    document.querySelectorAll("[data-f]").forEach(b => {
+      b.onclick = () => {
+        filter = b.dataset.f;
+        document.querySelectorAll("[data-f]").forEach(x => x.classList.toggle("on", x === b));
+        render();
+      };
+    });
+    render();
+  <\/script>
+</body>
+</html>`;
+    }
+
+    function exportMistakesMobileHtml() {
+      const { entries, archived } = getSortedMistakesForExport();
+      if (!entries.length && !archived.length) {
+        alert("错题本目前为空，先去听写几题再来导出手机复盘页吧！");
+        return;
+      }
+      const htmlContent = buildMobileReviewHtml(entries, archived);
+      const blob = new Blob([htmlContent], { type: "text/html;charset=utf-8" });
+      const a = document.createElement("a");
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+      a.href = URL.createObjectURL(blob);
+      a.download = `英语视听错题手机复盘_${stamp}.html`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
+    document.getElementById("exportPdfBtn").onclick = exportMistakesPdf;
+    document.getElementById("revExportPdfBtn").onclick = exportMistakesPdf;
+    document.getElementById("exportMobileBtn").onclick = exportMistakesMobileHtml;
+    document.getElementById("revExportMobileBtn").onclick = exportMistakesMobileHtml;
+
+    // Export Mistakes Markdown Report
+    document.getElementById("exportMistakesBtn").onclick = () => {
+      const { entries, archived } = getSortedMistakesForExport();
       if (!entries.length && !archived.length) {
         alert("错题本目前为空，先去听写一轮吧！");
         return;
       }
       const lines = [
         "# 英语视听 · 考前错题复盘报告",
-        `导出时间：${new Date().toLocaleString()}`,
-        `待消灭错题：${entries.length} 个 ｜ 已出师归档：${archived.length} 个`,
+        `> 导出时间：${new Date().toLocaleString()} ｜ 待消灭错题：**${entries.length}** 个 ｜ 已出师归档：**${archived.length}** 个`,
         "",
-        "## 一、待消灭错题清单（按错误次数排序）",
+        "## 一、待消灭错题清单（按高危优先排序）",
+        "",
+        "| # | 英文标准拼写 | 音标 | 中文释义 | 错因与上次错拼 | 巩固 | 笔记 |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
         ...entries.map((e, i) => {
-          const wrong = e.lastWrongInput ? ` | 上次错拼：${e.lastWrongInput}` : "";
-          const note = e.note ? ` | 笔记：${e.note}` : "";
-          const tip = e.tip ? ` | 提示：${e.tip}` : "";
-          return `${i + 1}. ${e.w} — ${e.zh || "无释义"} [${e.reason || "拼写偏差"} · 错${e.count}次 · 巩固${e.streak || 0}/2${wrong}${tip}${note}]`;
+          const wrong = e.lastWrongInput ? `上次错拼：~~${e.lastWrongInput}~~` : "跳过/手标";
+          const tip = e.tip ? `（${e.tip}）` : "";
+          return `| ${i + 1} | **${e.w}** | ${e.p ? `/${e.p}/` : "-"} | ${e.zh || "-"} | ${e.reason || "拼写偏差"}（错${e.count}次）· ${wrong}${tip} | ${e.streak || 0}/2 | ${e.note || ""} |`;
         }),
         "",
-        "## 二、纸笔遮盖自测版（遮住上面，看着中文在纸上默写一遍）",
-        ...entries.map((e, i) => `${i + 1}. ______________________ （${e.zh || e.w[0] + "..."}）`)
+        "## 二、第二天遮盖自测版（看着中文在纸上默写一遍）",
+        "",
+        ...entries.map((e, i) => `${i + 1}. \`____________________\` （${e.zh || e.w[0] + "..."}）`)
       ];
       if (archived.length) {
-        lines.push("", "## 三、已出师错题归档（考前顺眼再扫一遍）", ...archived.map((e, i) => `${i + 1}. ${e.w} — ${e.zh || ""}`));
+        lines.push("", "## 三、已出师错题归档（考前顺眼再扫一遍）", "", ...archived.map((e, i) => `${i + 1}. **${e.w}** — ${e.zh || ""}`));
       }
-      const blob = new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" });
+      const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = "英语视听错题复盘报告.txt";
+      a.download = "英语视听错题复盘清单.md";
       a.click();
       URL.revokeObjectURL(a.href);
     };
