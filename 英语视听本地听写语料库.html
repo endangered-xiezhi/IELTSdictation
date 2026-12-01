@@ -808,7 +808,13 @@
         </div>
 
         <div class="controls">
-          <select id="voiceSelect" title="选择 Mac 英语语音"></select>
+          <select id="audioSourceSelect" title="选择发音源（联网推荐有道/真人词典，离线用本地）">
+            <option value="youdao_uk" selected>🇬🇧 有道词典 · 英音 (推荐)</option>
+            <option value="youdao_us">🇺🇸 有道词典 · 美音</option>
+            <option value="dict_real">🎙 国际真人词典库</option>
+            <option value="local">💻 仅本地/Chrome 语音</option>
+          </select>
+          <select id="voiceSelect" title="本地或 Chrome 兜底英语语音"></select>
           <select id="rateSelect" title="语速">
             <option value="0.75">0.75x 慢速</option>
             <option value="0.9">0.9x 适中</option>
@@ -824,6 +830,7 @@
             <span>乱序</span>
           </label>
           <button class="icon-btn" id="testVoiceBtn" title="试听语音">🔊 试听</button>
+          <span id="audioStatusBadge" class="tag" style="font-size:11.5px; display:none;"></span>
         </div>
       </div>
 
@@ -1510,9 +1517,10 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       "eddy", "flo", "grandma", "grandpa", "reed", "rocko"
     ];
     const PREFERRED_VOICES = [
-      "samantha", "daniel", "karen", "alex", "ava", "allison", "siri",
-      "google us english", "google uk english", "sandy", "shelley", "serena", "moira"
+      "google uk english", "google us english", "ava", "zoe", "allison",
+      "daniel", "samantha", "karen", "alex", "serena", "moira", "siri", "sandy", "shelley"
     ];
+    const DICT_CACHE_KEY = "yingyu_shiting_dict_urls_v1";
 
     function loadState() {
       let data = null;
@@ -1526,6 +1534,7 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
         customItems: [],
         practicedCount: 0,
         theme: "light",
+        audioSource: "youdao_uk",
         rate: "1.0",
         repeat: "2",
         voiceURI: "",
@@ -1586,6 +1595,8 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
 
     // Elements
     const chapterListEl = document.getElementById("chapterList");
+    const audioSourceSelect = document.getElementById("audioSourceSelect");
+    const audioStatusBadge = document.getElementById("audioStatusBadge");
     const voiceSelect = document.getElementById("voiceSelect");
     const rateSelect = document.getElementById("rateSelect");
     const repeatSelect = document.getElementById("repeatSelect");
@@ -1722,7 +1733,18 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       }
     }
 
-    // Speech Synthesis setup
+    // Speech Synthesis & Real Dictionary Audio setup
+    function voiceQualityScore(v) {
+      const name = (v.name || "").toLowerCase();
+      let score = 1000;
+      if (/enhanced|premium|natural|优化|优质/i.test(v.name)) score -= 400;
+      if (/google/i.test(name)) score -= 300;
+      const idx = PREFERRED_VOICES.findIndex(p => name.includes(p));
+      if (idx !== -1) score -= (200 - idx * 10);
+      if (v.localService === false) score -= 50;
+      return score;
+    }
+
     function loadVoices() {
       if (!("speechSynthesis" in window)) {
         voiceSelect.innerHTML = '<option value="">浏览器不支持语音</option>';
@@ -1734,13 +1756,8 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       const pool = clean.length ? clean : english;
 
       pool.sort((a, b) => {
-        const aName = a.name.toLowerCase();
-        const bName = b.name.toLowerCase();
-        const aIdx = PREFERRED_VOICES.findIndex(p => aName.includes(p));
-        const bIdx = PREFERRED_VOICES.findIndex(p => bName.includes(p));
-        const aScore = aIdx === -1 ? 999 : aIdx;
-        const bScore = bIdx === -1 ? 999 : bIdx;
-        if (aScore !== bScore) return aScore - bScore;
+        const diff = voiceQualityScore(a) - voiceQualityScore(b);
+        if (diff !== 0) return diff;
         return a.name.localeCompare(b.name);
       });
 
@@ -1754,7 +1771,8 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
         const opt = document.createElement("option");
         opt.value = v.voiceURI;
         const accent = v.lang.includes("GB") ? "英音" : v.lang.includes("AU") ? "澳音" : "美音";
-        opt.textContent = `${v.name} (${accent})`;
+        const tag = /google/i.test(v.name) ? " · 在线" : /enhanced|premium|优化|优质/i.test(v.name) ? " · 高清" : "";
+        opt.textContent = `${v.name} (${accent}${tag})`;
         voiceSelect.appendChild(opt);
       }
       if (state.voiceURI && voices.some(v => v.voiceURI === state.voiceURI)) {
@@ -1766,6 +1784,39 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
     }
 
     let speakToken = 0;
+    let activeAudioEl = null;
+    let dictUrlCache = {};
+    try {
+      dictUrlCache = JSON.parse(localStorage.getItem(DICT_CACHE_KEY) || "{}");
+    } catch (e) { dictUrlCache = {}; }
+    const dictFailCache = new Map();
+
+    function setAudioBadge(text, ok = true) {
+      if (!text) {
+        audioStatusBadge.style.display = "none";
+        return;
+      }
+      audioStatusBadge.style.display = "inline-block";
+      audioStatusBadge.textContent = text;
+      audioStatusBadge.style.background = ok ? "var(--primary-soft)" : "var(--warning-soft)";
+      audioStatusBadge.style.color = ok ? "var(--primary)" : "var(--warning)";
+    }
+
+    function stopAllAudio() {
+      speakToken++;
+      if (activeAudioEl) {
+        try {
+          activeAudioEl.onplaying = activeAudioEl.onended = activeAudioEl.onerror = null;
+          activeAudioEl.pause();
+          activeAudioEl.src = "";
+        } catch (e) {}
+        activeAudioEl = null;
+      }
+      if ("speechSynthesis" in window) {
+        try { window.speechSynthesis.cancel(); } catch (e) {}
+      }
+    }
+
     function ttsClean(itemOrText) {
       if (itemOrText && typeof itemOrText === "object") {
         if (itemOrText.tts) return itemOrText.tts;
@@ -1778,20 +1829,113 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
         .replace(/\bsb\./gi, "somebody")
         .replace(/,(\S)/g, ", $1")
         .replace(/\./g, "")
-        .replace(/\ba\b/g, "uh");
+        .replace(/\ba\b/g, "uh")
+        .trim();
     }
 
-    function speakText(textOrItem, times = 1, onDone = null) {
-      const text = ttsClean(textOrItem);
+    function playAudioOnce(url, rate, myToken) {
+      return new Promise(resolve => {
+        if (myToken !== speakToken) return resolve("cancelled");
+        let settled = false;
+        let started = false;
+        const audio = new Audio();
+        activeAudioEl = audio;
+        audio.preload = "auto";
+        audio.playbackRate = Math.max(0.5, Math.min(2.0, rate || 1.0));
+
+        const done = res => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(loadTimer);
+          clearTimeout(playTimer);
+          audio.onplaying = audio.onended = audio.onerror = null;
+          if (res !== "ended") {
+            try { audio.pause(); } catch (e) {}
+          }
+          if (activeAudioEl === audio) activeAudioEl = null;
+          resolve(res);
+        };
+
+        const loadTimer = setTimeout(() => {
+          if (!started) done("timeout");
+        }, 3500);
+        const playTimer = setTimeout(() => done("timeout"), 18000);
+
+        audio.onplaying = () => {
+          if (myToken !== speakToken) return done("cancelled");
+          started = true;
+          clearTimeout(loadTimer);
+        };
+        audio.onended = () => done("ended");
+        audio.onerror = () => done("error");
+        audio.src = url;
+        const p = audio.play();
+        if (p && p.catch) {
+          p.catch(err => done(err && err.name === "NotAllowedError" ? "blocked" : "error"));
+        }
+      });
+    }
+
+    async function playAudioRepeated(url, rate, myToken, times, badgeLabel) {
+      setAudioBadge(badgeLabel, true);
+      const r1 = await playAudioOnce(url, rate, myToken);
+      if (r1 !== "ended") return r1;
+      if (times > 1) {
+        await new Promise(r => setTimeout(r, 420));
+        if (myToken !== speakToken) return "cancelled";
+        const r2 = await playAudioOnce(url, rate, myToken);
+        return r2;
+      }
+      return "ended";
+    }
+
+    async function fetchDictRealUrl(word) {
+      const key = word.toLowerCase();
+      if (dictUrlCache[key]) return dictUrlCache[key];
+      const failedAt = dictFailCache.get(key) || 0;
+      if (failedAt && Date.now() - failedAt < 120000) return null;
+
+      const ctrl = "AbortController" in window ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 2600) : null;
+      try {
+        const resp = await fetch(
+          `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(key)}`,
+          ctrl ? { signal: ctrl.signal } : {}
+        );
+        if (!resp.ok) throw new Error("http");
+        const data = await resp.json();
+        const ph = (data && data[0] && data[0].phonetics) || [];
+        const uk = ph.find(x => x.audio && /uk|_gb|-uk\./i.test(x.audio));
+        const any = ph.find(x => x.audio);
+        let url = uk ? uk.audio : (any ? any.audio : null);
+        if (url && url.startsWith("//")) url = "https:" + url;
+        if (!url) {
+          dictFailCache.set(key, Date.now());
+          return null;
+        }
+        dictUrlCache[key] = url;
+        try {
+          const keys = Object.keys(dictUrlCache);
+          if (keys.length > 1500) delete dictUrlCache[keys[0]];
+          localStorage.setItem(DICT_CACHE_KEY, JSON.stringify(dictUrlCache));
+        } catch (e) {}
+        return url;
+      } catch (e) {
+        dictFailCache.set(key, Date.now());
+        return null;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    function speakLocalTTS(text, times, rate, myToken, onDone, isFallback = false) {
       if (!("speechSynthesis" in window) || !text) {
         if (onDone) onDone();
         return;
       }
-      const myToken = ++speakToken;
-      window.speechSynthesis.cancel();
-
       const chosenVoice = voices.find(v => v.voiceURI === voiceSelect.value) || null;
-      const rate = parseFloat(rateSelect.value) || 1.0;
+      const voiceLabel = chosenVoice ? chosenVoice.name.split(" ")[0] : "系统语音";
+      setAudioBadge((isFallback ? "💻 在线超时回退: " : "💻 ") + voiceLabel, !isFallback);
 
       function speakOne(remaining) {
         if (myToken !== speakToken) return;
@@ -1813,8 +1957,61 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
         window.speechSynthesis.speak(utter);
       }
 
-      // Safari requires a short delay after cancel()
       setTimeout(() => speakOne(times), 45);
+    }
+
+    async function speakText(textOrItem, times = 1, onDone = null) {
+      const text = ttsClean(textOrItem);
+      if (!text) {
+        if (onDone) onDone();
+        return;
+      }
+      stopAllAudio();
+      const myToken = speakToken;
+      const rate = parseFloat(rateSelect.value) || 1.0;
+      const source = audioSourceSelect.value || "youdao_uk";
+      const online = navigator.onLine !== false;
+
+      if (source !== "local" && online) {
+        if (source === "dict_real" && /^[A-Za-z][A-Za-z'’-]*$/.test(text)) {
+          setAudioBadge("🎙 获取真人词典…", true);
+          const realUrl = await fetchDictRealUrl(text.replace(/’/g, "'"));
+          if (myToken !== speakToken) return;
+          if (realUrl) {
+            const res = await playAudioRepeated(realUrl, rate, myToken, times, "🎙 国际真人词典");
+            if (res === "cancelled") return;
+            if (res === "ended") {
+              if (onDone) onDone();
+              return;
+            }
+          }
+        }
+
+        const primaryType = source === "youdao_us" ? 2 : 1;
+        const primaryLabel = primaryType === 1 ? "🇬🇧 有道英音" : "🇺🇸 有道美音";
+        const primaryUrl = `https://dict.youdao.com/dictvoice?audio=${encodeURIComponent(text)}&type=${primaryType}`;
+        const res1 = await playAudioRepeated(primaryUrl, rate, myToken, times, primaryLabel);
+        if (res1 === "cancelled") return;
+        if (res1 === "ended") {
+          if (onDone) onDone();
+          return;
+        }
+
+        const altType = primaryType === 1 ? 2 : 1;
+        const altLabel = altType === 1 ? "🇬🇧 有道英音" : "🇺🇸 有道美音";
+        const altUrl = `https://dict.youdao.com/dictvoice?audio=${encodeURIComponent(text)}&type=${altType}`;
+        const res2 = await playAudioRepeated(altUrl, rate, myToken, times, altLabel);
+        if (res2 === "cancelled") return;
+        if (res2 === "ended") {
+          if (onDone) onDone();
+          return;
+        }
+
+        speakLocalTTS(text, times, rate, myToken, onDone, true);
+        return;
+      }
+
+      speakLocalTTS(text, times, rate, myToken, onDone, false);
     }
 
     function shuffleArray(arr) {
@@ -2226,8 +2423,7 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       paperPaused = false;
       clearTimeout(paperTimer);
       clearInterval(paperCountdownTimer);
-      speakToken++;
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      stopAllAudio();
     }
 
     function startPaperMode() {
@@ -2392,6 +2588,12 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       tab.onclick = () => setMode(tab.dataset.mode);
     });
 
+    audioSourceSelect.value = state.audioSource || "youdao_uk";
+    audioSourceSelect.onchange = () => {
+      state.audioSource = audioSourceSelect.value;
+      saveState();
+      setAudioBadge("", true);
+    };
     voiceSelect.onchange = () => { state.voiceURI = voiceSelect.value; saveState(); };
     rateSelect.value = state.rate || "1.0";
     rateSelect.onchange = () => { state.rate = rateSelect.value; saveState(); };
@@ -2487,8 +2689,7 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       if (paperPaused) {
         clearTimeout(paperTimer);
         clearInterval(paperCountdownTimer);
-        speakToken++;
-        if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+        stopAllAudio();
         document.getElementById("paperPauseBtn").textContent = "▶ 继续";
         document.getElementById("paperCountdown").textContent = "已暂停";
       } else {
