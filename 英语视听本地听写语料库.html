@@ -753,6 +753,23 @@
       margin-left: 6px;
       font-weight: 400;
     }
+    .badge.resume {
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+    .chapter-mini-bar {
+      width: 100%;
+      height: 3px;
+      background: var(--surface-2);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 3px;
+    }
+    .chapter-mini-bar > div {
+      height: 100%;
+      background: var(--primary);
+      border-radius: 999px;
+    }
     .hidden { display: none !important; }
 
     #printArea {
@@ -868,8 +885,9 @@
       <!-- Typing Mode -->
       <section class="card" id="typingSection">
         <div class="progress-header">
-          <div>
+          <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
             <h2 class="chapter-heading" id="typingChapterTitle">加载中...</h2>
+            <span id="resumeStatusTag" class="tag hidden" style="background:var(--warning-soft); color:var(--warning);"></span>
           </div>
           <div class="progress-meta">
             <select id="typingSliceSelect" class="hidden" title="大章节分批听写"></select>
@@ -971,6 +989,7 @@
             <div class="paper-timer" id="paperCountdown">点击下方开始后将自动连续报词</div>
             <div class="paper-controls">
               <button class="speak-btn" id="paperStartBtn">▶ 开始连播听写</button>
+              <button class="btn-secondary hidden" id="paperRestartBtn">↻ 从第 1 题重播</button>
               <button class="btn-secondary" id="paperPauseBtn" disabled>⏸ 暂停</button>
               <button class="btn-secondary" id="paperReplayBtn" disabled>↺ 重播当前词</button>
               <button class="btn-secondary" id="paperRevealBtn">👁 显示全部答案核对</button>
@@ -1575,18 +1594,29 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
         repeat: "2",
         voiceURI: "",
         autoGraduate: true,
-        expandedGroups: {}
+        expandedGroups: {},
+        typingProgress: {},
+        paperProgress: {},
+        lastChapterId: "ch1",
+        lastMode: "typing",
+        lastSliceByChapter: {},
+        shuffle: false
       };
       if (!data) return def;
       const merged = { ...def, ...data };
       merged.mistakes = merged.mistakes || {};
       merged.masteredArchive = merged.masteredArchive || {};
       merged.expandedGroups = merged.expandedGroups || {};
+      merged.typingProgress = merged.typingProgress || {};
+      merged.paperProgress = merged.paperProgress || {};
+      merged.lastSliceByChapter = merged.lastSliceByChapter || {};
       // Hydrate legacy mistake entries
       for (const [k, v] of Object.entries(merged.mistakes)) {
         merged.mistakes[k] = {
           w: v.w || k,
           zh: v.zh || "",
+          p: v.p || "",
+          tts: v.tts || "",
           tip: v.tip || "",
           count: v.count || 1,
           streak: typeof v.streak === "number" ? v.streak : 0,
@@ -1613,6 +1643,11 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
     let sessionIdx = 0;
     let sessionCorrect = 0;
     let sessionAttempted = 0;
+    let sessionIsCustom = false;
+    let currentTypingSliceKey = "all";
+    let currentTypingKey = "";
+    let pendingDraftInput = "";
+    let resumedHintText = "";
     let hintVisible = false;
     let currentEvaluated = false;
 
@@ -1628,6 +1663,8 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
     let paperPaused = false;
     let paperTimer = null;
     let paperCountdownTimer = null;
+    let currentPaperSliceKey = "all";
+    let currentPaperKey = "";
 
     // Elements
     const chapterListEl = document.getElementById("chapterList");
@@ -1697,33 +1734,75 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       document.getElementById("statMistakes").textContent = Object.keys(state.mistakes).length;
     }
 
+    function makeProgressKey(chId, sliceKey) {
+      return `${chId}__${sliceKey || "all"}`;
+    }
+
+    function pruneProgressMap(map, limit = 45) {
+      const keys = Object.keys(map);
+      if (keys.length <= limit) return;
+      keys.sort((a, b) => (map[a].updatedAt || 0) - (map[b].updatedAt || 0));
+      for (let i = 0; i < keys.length - limit; i++) {
+        delete map[keys[i]];
+      }
+    }
+
+    function getChapterSavedProgress(chId) {
+      const entries = Object.values(state.typingProgress || {}).filter(
+        p => p && p.chId === chId && Array.isArray(p.order) && p.order.length > 0 &&
+             (p.idx > 0 || p.attempted > 0 || (p.draftInput || "").length > 0) &&
+             p.idx < p.order.length
+      );
+      if (!entries.length) return null;
+      entries.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      const latest = entries[0];
+      const total = latest.order.length;
+      const done = Math.min(latest.idx || 0, total);
+      return {
+        batches: entries.length,
+        done,
+        total,
+        pct: total ? Math.round((done / total) * 100) : 0
+      };
+    }
+
     function renderSidebar() {
       updateGlobalStats();
       chapterListEl.innerHTML = "";
       const mistakeCount = Object.keys(state.mistakes).length;
+      const mistakeProg = getChapterSavedProgress("mistakes");
 
       const mistakeBtn = document.createElement("button");
       mistakeBtn.className = "chapter-item" + (activeChapterId === "mistakes" ? " active" : "");
       mistakeBtn.innerHTML = `
         <div class="chapter-top">
           <span>🔥 错题本专项</span>
-          <span class="badge ${mistakeCount > 0 ? "danger" : ""}">${mistakeCount}</span>
+          <span style="display:flex; gap:4px; align-items:center;">
+            ${mistakeProg ? `<span class="badge resume">续 ${mistakeProg.done}/${mistakeProg.total}</span>` : ""}
+            <span class="badge ${mistakeCount > 0 ? "danger" : ""}">${mistakeCount}</span>
+          </span>
         </div>
         <div class="chapter-desc">自动保存错题，连对2次出师</div>
+        ${mistakeProg && mistakeProg.pct > 0 ? `<div class="chapter-mini-bar"><div style="width:${mistakeProg.pct}%"></div></div>` : ""}
       `;
       mistakeBtn.onclick = () => selectChapter("mistakes");
       chapterListEl.appendChild(mistakeBtn);
 
       for (const ch of CHAPTERS) {
         const count = ch.id === "custom" ? state.customItems.length : ch.items.length;
+        const prog = getChapterSavedProgress(ch.id);
         const btn = document.createElement("button");
         btn.className = "chapter-item" + (activeChapterId === ch.id ? " active" : "");
         btn.innerHTML = `
           <div class="chapter-top">
             <span>${ch.title}</span>
-            <span class="badge">${count}</span>
+            <span style="display:flex; gap:4px; align-items:center;">
+              ${prog ? `<span class="badge resume">续 ${prog.done}/${prog.total}</span>` : ""}
+              <span class="badge">${count}</span>
+            </span>
           </div>
           <div class="chapter-desc">${ch.desc}</div>
+          ${prog && prog.pct > 0 ? `<div class="chapter-mini-bar"><div style="width:${prog.pct}%"></div></div>` : ""}
         `;
         btn.onclick = () => selectChapter(ch.id);
         chapterListEl.appendChild(btn);
@@ -1738,10 +1817,11 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       for (const grp of WANGLU_GROUPS) {
         const subChs = WANGLU_CHAPTERS.filter(c => c.groupId === grp.id);
         const isOpen = !!state.expandedGroups[grp.id] || subChs.some(c => c.id === activeChapterId);
+        const grpHasResume = subChs.some(c => !!getChapterSavedProgress(c.id));
 
         const hdr = document.createElement("button");
         hdr.className = "group-header";
-        hdr.innerHTML = `<span>${isOpen ? "▾" : "▸"} ${grp.title}</span>`;
+        hdr.innerHTML = `<span>${isOpen ? "▾" : "▸"} ${grp.title}</span>${grpHasResume ? `<span class="badge resume">有进度</span>` : ""}`;
         hdr.onclick = () => {
           state.expandedGroups[grp.id] = !isOpen;
           saveState();
@@ -1753,13 +1833,18 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
           const box = document.createElement("div");
           box.className = "group-children";
           for (const ch of subChs) {
+            const prog = getChapterSavedProgress(ch.id);
             const btn = document.createElement("button");
             btn.className = "chapter-item" + (activeChapterId === ch.id ? " active" : "");
             btn.innerHTML = `
               <div class="chapter-top">
                 <span>${ch.title}</span>
-                <span class="badge">${ch.items.length}</span>
+                <span style="display:flex; gap:4px; align-items:center;">
+                  ${prog ? `<span class="badge resume">${prog.batches > 1 ? `${prog.batches}批在练` : `续 ${prog.done}/${prog.total}`}</span>` : ""}
+                  <span class="badge">${ch.items.length}</span>
+                </span>
               </div>
+              ${prog && prog.pct > 0 ? `<div class="chapter-mini-bar"><div style="width:${prog.pct}%"></div></div>` : ""}
             `;
             btn.onclick = () => selectChapter(ch.id);
             box.appendChild(btn);
@@ -2115,8 +2200,11 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
     }
 
     function selectChapter(chId) {
+      if (activeMode === "typing") saveTypingProgress(false);
       stopPaperMode();
       activeChapterId = chId;
+      state.lastChapterId = chId;
+      saveState();
       renderSidebar();
       if (activeMode === "typing") startTypingSession();
       else if (activeMode === "paper") setupPaperMode();
@@ -2125,8 +2213,11 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
     }
 
     function setMode(mode) {
+      if (activeMode === "typing") saveTypingProgress(false);
       stopPaperMode();
       activeMode = mode;
+      state.lastMode = mode;
+      saveState();
       document.querySelectorAll(".mode-tab").forEach(t => {
         t.classList.toggle("active", t.dataset.mode === mode);
       });
@@ -2141,27 +2232,36 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       else renderBrowseTable();
     }
 
-    function populateSliceSelect(selectEl, totalCount, chunkSize, onChangeFn) {
+    function populateSliceSelect(selectEl, totalCount, chunkSize, onChangeFn, chId = "", modeTag = "typing") {
       if (totalCount <= chunkSize) {
         selectEl.classList.add("hidden");
         selectEl.innerHTML = "";
-        return [0, totalCount];
+        return [0, totalCount, "all"];
       }
-      const prevVal = selectEl.value;
+      const savedPref = chId && state.lastSliceByChapter && state.lastSliceByChapter[chId + "_" + modeTag];
+      const prevVal = selectEl.value || savedPref || "";
       selectEl.classList.remove("hidden");
       selectEl.innerHTML = "";
       const chunks = Math.ceil(totalCount / chunkSize);
+      const progMap = modeTag === "paper" ? (state.paperProgress || {}) : (state.typingProgress || {});
+
       for (let c = 0; c < chunks; c++) {
         const start = c * chunkSize;
         const end = Math.min(totalCount, (c + 1) * chunkSize);
+        const val = `${start}:${end}`;
         const opt = document.createElement("option");
-        opt.value = `${start}:${end}`;
-        opt.textContent = `第 ${c + 1} 批 (${start + 1}–${end})`;
+        opt.value = val;
+        const p = chId ? progMap[makeProgressKey(chId, val)] : null;
+        const progTag = p && p.idx > 0 && p.order && p.idx < p.order.length ? ` [续 ${p.idx}/${p.order.length}]` : "";
+        opt.textContent = `第 ${c + 1} 批 (${start + 1}–${end})${progTag}`;
         selectEl.appendChild(opt);
       }
+      const allVal = `0:${totalCount}`;
       const allOpt = document.createElement("option");
-      allOpt.value = `0:${totalCount}`;
-      allOpt.textContent = `全部 (${totalCount})`;
+      allOpt.value = allVal;
+      const pAll = chId ? progMap[makeProgressKey(chId, allVal)] : null;
+      const allTag = pAll && pAll.idx > 0 && pAll.order && pAll.idx < pAll.order.length ? ` [续 ${pAll.idx}/${pAll.order.length}]` : "";
+      allOpt.textContent = `全部 (${totalCount})${allTag}`;
       selectEl.appendChild(allOpt);
       if (prevVal && Array.from(selectEl.options).some(o => o.value === prevVal)) {
         selectEl.value = prevVal;
@@ -2170,24 +2270,126 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       }
       selectEl.onchange = onChangeFn;
       const [s, e] = selectEl.value.split(":").map(Number);
-      return [s, e];
+      return [s, e, selectEl.value];
+    }
+
+    function saveTypingProgress(shouldRenderSidebar = false) {
+      if (sessionIsCustom || !currentTypingKey || !sessionList.length) return;
+      const effectiveIdx = currentEvaluated ? sessionIdx + 1 : sessionIdx;
+      const draft = currentEvaluated ? "" : (dictationInput.value || "");
+      if (effectiveIdx >= sessionList.length) {
+        if (state.typingProgress[currentTypingKey]) {
+          delete state.typingProgress[currentTypingKey];
+          saveState();
+          if (shouldRenderSidebar) renderSidebar();
+        }
+        return;
+      }
+      if (effectiveIdx === 0 && sessionAttempted === 0 && !draft.trim()) {
+        return;
+      }
+      state.typingProgress[currentTypingKey] = {
+        chId: activeChapterId,
+        sliceKey: currentTypingSliceKey,
+        order: sessionList.map(i => i.w),
+        idx: effectiveIdx,
+        correct: sessionCorrect,
+        attempted: sessionAttempted,
+        missedWords: sessionList.filter(i => i._missedThisRun).map(i => i.w),
+        draftInput: draft,
+        shuffled: shuffleToggle.checked,
+        updatedAt: Date.now()
+      };
+      pruneProgressMap(state.typingProgress, 45);
+      saveState();
+      if (shouldRenderSidebar) renderSidebar();
+    }
+
+    function rebuildOrderedList(baseItems, savedOrder, missedWordList = []) {
+      const byWord = new Map();
+      for (const it of baseItems) {
+        byWord.set(it.w.toLowerCase(), { ...it });
+      }
+      const missedSet = new Set((missedWordList || []).map(w => w.toLowerCase()));
+      const result = [];
+      const used = new Set();
+      for (const w of savedOrder) {
+        const k = w.toLowerCase();
+        const found = byWord.get(k);
+        if (found && !used.has(k)) {
+          if (missedSet.has(k)) found._missedThisRun = true;
+          result.push(found);
+          used.add(k);
+        }
+      }
+      for (const it of baseItems) {
+        const k = it.w.toLowerCase();
+        if (!used.has(k)) {
+          result.push({ ...it });
+          used.add(k);
+        }
+      }
+      return result;
     }
 
     // Typing Mode
-    function startTypingSession(customSubset = null, keepSlice = false) {
+    function startTypingSession(customSubset = null, keepSlice = false, forceFresh = false) {
       const meta = getChapterMeta(activeChapterId);
       document.getElementById("typingChapterTitle").textContent = meta.title;
       const fullBase = customSubset || getChapterItems(activeChapterId);
       const typingSliceEl = document.getElementById("typingSliceSelect");
       if (!keepSlice) typingSliceEl.value = "";
-      const [sStart, sEnd] = customSubset
-        ? (typingSliceEl.classList.add("hidden"), [0, fullBase.length])
-        : populateSliceSelect(typingSliceEl, fullBase.length, 100, () => startTypingSession(null, true));
+      sessionIsCustom = !!customSubset;
+
+      const [sStart, sEnd, sliceKey] = customSubset
+        ? (typingSliceEl.classList.add("hidden"), [0, fullBase.length, "custom"])
+        : populateSliceSelect(
+            typingSliceEl,
+            fullBase.length,
+            100,
+            () => startTypingSession(null, true, false),
+            activeChapterId,
+            "typing"
+          );
+
       const base = fullBase.slice(sStart, sEnd);
-      sessionList = shuffleToggle.checked ? shuffleArray(base) : [...base];
-      sessionIdx = 0;
-      sessionCorrect = 0;
-      sessionAttempted = 0;
+      currentTypingSliceKey = sliceKey;
+      currentTypingKey = sessionIsCustom ? "" : makeProgressKey(activeChapterId, sliceKey);
+      pendingDraftInput = "";
+      resumedHintText = "";
+
+      if (!sessionIsCustom) {
+        state.lastSliceByChapter[activeChapterId + "_typing"] = sliceKey;
+        if (forceFresh && state.typingProgress[currentTypingKey]) {
+          delete state.typingProgress[currentTypingKey];
+        }
+        saveState();
+      }
+
+      const saved = !sessionIsCustom && !forceFresh ? state.typingProgress[currentTypingKey] : null;
+      if (
+        saved &&
+        Array.isArray(saved.order) &&
+        saved.order.length > 0 &&
+        (saved.idx > 0 || saved.attempted > 0 || (saved.draftInput || "").trim()) &&
+        saved.idx < saved.order.length
+      ) {
+        sessionList = rebuildOrderedList(base, saved.order, saved.missedWords);
+        sessionIdx = Math.min(saved.idx || 0, Math.max(0, sessionList.length - 1));
+        sessionCorrect = saved.correct || 0;
+        sessionAttempted = saved.attempted || 0;
+        pendingDraftInput = saved.draftInput || "";
+        if (typeof saved.shuffled === "boolean") {
+          shuffleToggle.checked = saved.shuffled;
+          state.shuffle = saved.shuffled;
+        }
+        resumedHintText = `📌 已接续上次进度（第 ${sessionIdx + 1} / ${sessionList.length} 题）`;
+      } else {
+        sessionList = shuffleToggle.checked ? shuffleArray(base) : [...base];
+        sessionIdx = 0;
+        sessionCorrect = 0;
+        sessionAttempted = 0;
+      }
 
       document.getElementById("typingSummary").classList.remove("show");
       document.getElementById("typingStage").classList.remove("hidden");
@@ -2195,6 +2397,7 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       if (!sessionList.length) {
         document.getElementById("typingStage").classList.add("hidden");
         document.getElementById("typingSummary").classList.add("show");
+        document.getElementById("resumeStatusTag").classList.add("hidden");
         document.getElementById("summaryStats").textContent =
           activeChapterId === "mistakes"
             ? "当前错题本为空，太棒了！去其他章节听写试试吧。"
@@ -2215,16 +2418,27 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       currentEvaluated = false;
       hintVisible = document.getElementById("alwaysShowZh").checked;
 
+      const resumeEl = document.getElementById("resumeStatusTag");
+      if (resumedHintText) {
+        resumeEl.textContent = resumedHintText;
+        resumeEl.classList.remove("hidden");
+        resumedHintText = "";
+      } else {
+        resumeEl.classList.add("hidden");
+      }
+
       document.getElementById("typingCounter").textContent = `${sessionIdx + 1} / ${sessionList.length}`;
       const acc = sessionAttempted ? Math.round((sessionCorrect / sessionAttempted) * 100) + "%" : "-";
       document.getElementById("typingAccuracy").textContent = `本次正确率 ${acc}`;
       document.getElementById("typingProgressBar").style.width = `${Math.round((sessionIdx / sessionList.length) * 100)}%`;
 
-      dictationInput.value = "";
+      dictationInput.value = pendingDraftInput || "";
+      pendingDraftInput = "";
       dictationInput.className = "dictation-input";
       dictationInput.disabled = false;
       feedbackPanel.className = "feedback-panel";
       renderHint();
+      saveTypingProgress(true);
       dictationInput.focus();
 
       if (shouldSpeak) {
@@ -2406,6 +2620,7 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
 
       saveState();
       updateGlobalStats();
+      saveTypingProgress(true);
       const acc = Math.round((sessionCorrect / sessionAttempted) * 100) + "%";
       document.getElementById("typingAccuracy").textContent = `本次正确率 ${acc}`;
 
@@ -2421,6 +2636,12 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
     }
 
     function finishTypingSession() {
+      if (!sessionIsCustom && currentTypingKey && state.typingProgress[currentTypingKey]) {
+        delete state.typingProgress[currentTypingKey];
+        saveState();
+        renderSidebar();
+      }
+      document.getElementById("resumeStatusTag").classList.add("hidden");
       document.getElementById("typingProgressBar").style.width = "100%";
       document.getElementById("typingStage").classList.add("hidden");
       document.getElementById("typingSummary").classList.add("show");
@@ -2434,47 +2655,100 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
     }
 
     // Paper Mode
-    function setupPaperMode(keepSlice = false) {
+    function savePaperProgress() {
+      if (!currentPaperKey || !paperList.length) return;
+      if (paperIdx >= paperList.length) {
+        if (state.paperProgress[currentPaperKey]) {
+          delete state.paperProgress[currentPaperKey];
+          saveState();
+        }
+        return;
+      }
+      if (paperIdx === 0 && !paperRunning) return;
+      state.paperProgress[currentPaperKey] = {
+        chId: activeChapterId,
+        sliceKey: currentPaperSliceKey,
+        order: paperList.map(i => i.w),
+        idx: paperIdx,
+        shuffled: shuffleToggle.checked,
+        updatedAt: Date.now()
+      };
+      pruneProgressMap(state.paperProgress, 45);
+      saveState();
+    }
+
+    function setupPaperMode(keepSlice = false, forceFresh = false) {
       const meta = getChapterMeta(activeChapterId);
       document.getElementById("paperChapterTitle").textContent = `${meta.title} · 纸笔连播模式`;
       const fullBase = getChapterItems(activeChapterId);
       const paperSliceEl = document.getElementById("paperSliceSelect");
       if (!keepSlice) paperSliceEl.value = "";
-      const [pStart, pEnd] = populateSliceSelect(paperSliceEl, fullBase.length, 50, () => setupPaperMode(true));
+      const [pStart, pEnd, sliceKey] = populateSliceSelect(
+        paperSliceEl,
+        fullBase.length,
+        50,
+        () => setupPaperMode(true, false),
+        activeChapterId,
+        "paper"
+      );
       const base = fullBase.slice(pStart, pEnd);
-      paperList = shuffleToggle.checked ? shuffleArray(base) : [...base];
-      paperIdx = 0;
-      document.getElementById("paperBigStatus").textContent = paperList.length
-        ? `共 ${paperList.length} 题，准备就绪`
-        : "当前章节无词条";
-      document.getElementById("paperCountdown").textContent = "拿好纸和笔，点击「开始连播听写」";
+      currentPaperSliceKey = sliceKey;
+      currentPaperKey = makeProgressKey(activeChapterId, sliceKey);
+      state.lastSliceByChapter[activeChapterId + "_paper"] = sliceKey;
+      if (forceFresh && state.paperProgress[currentPaperKey]) {
+        delete state.paperProgress[currentPaperKey];
+      }
+      saveState();
+
+      const savedPaper = !forceFresh ? state.paperProgress[currentPaperKey] : null;
+      const startBtn = document.getElementById("paperStartBtn");
+      const restartBtn = document.getElementById("paperRestartBtn");
+
+      if (savedPaper && Array.isArray(savedPaper.order) && savedPaper.idx > 0 && savedPaper.idx < savedPaper.order.length) {
+        paperList = rebuildOrderedList(base, savedPaper.order);
+        paperIdx = Math.min(savedPaper.idx, Math.max(0, paperList.length - 1));
+        document.getElementById("paperBigStatus").textContent = `📌 上次停在第 ${paperIdx + 1} / ${paperList.length} 题`;
+        document.getElementById("paperCountdown").textContent = "点击下方可接着播，或点「从第 1 题重播」";
+        startBtn.textContent = `▶ 从第 ${paperIdx + 1} 题继续连播`;
+        restartBtn.classList.remove("hidden");
+      } else {
+        paperList = shuffleToggle.checked ? shuffleArray(base) : [...base];
+        paperIdx = 0;
+        document.getElementById("paperBigStatus").textContent = paperList.length
+          ? `共 ${paperList.length} 题，准备就绪`
+          : "当前章节无词条";
+        document.getElementById("paperCountdown").textContent = "拿好纸和笔，点击「开始连播听写」";
+        startBtn.textContent = "▶ 开始连播听写";
+        restartBtn.classList.add("hidden");
+      }
+
       document.getElementById("paperAnswerWrap").classList.add("hidden");
-      document.getElementById("paperStartBtn").disabled = !paperList.length;
+      startBtn.disabled = !paperList.length;
       document.getElementById("paperPauseBtn").disabled = true;
       document.getElementById("paperReplayBtn").disabled = true;
     }
 
     function stopPaperMode() {
+      const wasActive = paperRunning || paperPaused;
       paperRunning = false;
       paperPaused = false;
       clearTimeout(paperTimer);
       clearInterval(paperCountdownTimer);
       stopAllAudio();
+      if (wasActive) savePaperProgress();
     }
 
-    function startPaperMode() {
+    function startPaperMode(forceFresh = false) {
       if (!paperList.length) return;
       stopPaperMode();
-      const fullPaper = getChapterItems(activeChapterId);
-      const pSliceEl = document.getElementById("paperSliceSelect");
-      const [ps, pe] = pSliceEl.classList.contains("hidden") ? [0, fullPaper.length] : pSliceEl.value.split(":").map(Number);
-      const slicedPaper = fullPaper.slice(ps, pe);
-      paperList = shuffleToggle.checked ? shuffleArray(slicedPaper) : [...slicedPaper];
-      paperIdx = 0;
+      if (forceFresh) {
+        setupPaperMode(true, true);
+      }
       paperRunning = true;
       paperPaused = false;
       document.getElementById("paperAnswerWrap").classList.add("hidden");
       document.getElementById("paperStartBtn").disabled = true;
+      document.getElementById("paperRestartBtn").classList.add("hidden");
       document.getElementById("paperPauseBtn").disabled = false;
       document.getElementById("paperPauseBtn").textContent = "⏸ 暂停";
       document.getElementById("paperReplayBtn").disabled = false;
@@ -2485,14 +2759,20 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       if (!paperRunning || paperPaused) return;
       if (paperIdx >= paperList.length) {
         paperRunning = false;
+        if (currentPaperKey && state.paperProgress[currentPaperKey]) {
+          delete state.paperProgress[currentPaperKey];
+          saveState();
+        }
         document.getElementById("paperBigStatus").textContent = "✅ 本组全部播报完毕！";
         document.getElementById("paperCountdown").textContent = "点击「显示全部答案核对」用红笔批改草稿纸";
         document.getElementById("paperStartBtn").disabled = false;
+        document.getElementById("paperStartBtn").textContent = "▶ 再播一遍";
         document.getElementById("paperPauseBtn").disabled = true;
         revealPaperAnswers();
         return;
       }
 
+      savePaperProgress();
       const item = paperList[paperIdx];
       document.getElementById("paperBigStatus").textContent = `正在听写第 ${paperIdx + 1} / ${paperList.length} 题`;
       document.getElementById("paperCountdown").textContent = "🔊 朗读中...";
@@ -2635,7 +2915,20 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
     rateSelect.onchange = () => { state.rate = rateSelect.value; saveState(); };
     repeatSelect.value = state.repeat || "2";
     repeatSelect.onchange = () => { state.repeat = repeatSelect.value; saveState(); };
-    shuffleToggle.onchange = () => selectChapter(activeChapterId);
+    shuffleToggle.checked = !!state.shuffle;
+    shuffleToggle.onchange = () => {
+      if (activeMode === "typing" && !sessionIsCustom && (sessionIdx > 0 || sessionAttempted > 0)) {
+        if (!confirm(`当前组已打到第 ${sessionIdx + 1} 题，切换「顺序/乱序」将清除本组断点从第 1 题重新开始，确定吗？`)) {
+          shuffleToggle.checked = !shuffleToggle.checked;
+          return;
+        }
+      }
+      state.shuffle = shuffleToggle.checked;
+      saveState();
+      if (activeMode === "typing") startTypingSession(null, true, true);
+      else if (activeMode === "paper") setupPaperMode(true, true);
+      else selectChapter(activeChapterId);
+    };
 
     document.getElementById("testVoiceBtn").onclick = () => {
       speakText("Hello! Ready for English listening dictation.", 1);
@@ -2673,8 +2966,8 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
         document.getElementById("removeMistakeBtn").classList.add("hidden");
       }
     };
-    document.getElementById("restartTypingBtn").onclick = () => startTypingSession();
-    document.getElementById("summaryRestartBtn").onclick = () => startTypingSession();
+    document.getElementById("restartTypingBtn").onclick = () => startTypingSession(null, true, true);
+    document.getElementById("summaryRestartBtn").onclick = () => startTypingSession(null, true, true);
     document.getElementById("summaryWrongOnlyBtn").onclick = () => {
       const missed = sessionList.filter(i => i._missedThisRun).map(i => {
         const copy = { ...i };
@@ -2683,6 +2976,14 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       });
       startTypingSession(missed);
     };
+
+    let draftSaveTimer = null;
+    dictationInput.addEventListener("input", () => {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = setTimeout(() => {
+        if (!currentEvaluated) saveTypingProgress(false);
+      }, 180);
+    });
 
     // Keyboard shortcuts
     dictationInput.addEventListener("keydown", e => {
@@ -2718,7 +3019,8 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
     });
 
     // Paper mode events
-    document.getElementById("paperStartBtn").onclick = startPaperMode;
+    document.getElementById("paperStartBtn").onclick = () => startPaperMode(false);
+    document.getElementById("paperRestartBtn").onclick = () => startPaperMode(true);
     document.getElementById("paperPauseBtn").onclick = () => {
       if (!paperRunning) return;
       paperPaused = !paperPaused;
@@ -2726,8 +3028,9 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
         clearTimeout(paperTimer);
         clearInterval(paperCountdownTimer);
         stopAllAudio();
+        savePaperProgress();
         document.getElementById("paperPauseBtn").textContent = "▶ 继续";
-        document.getElementById("paperCountdown").textContent = "已暂停";
+        document.getElementById("paperCountdown").textContent = `已暂停在第 ${paperIdx + 1} 题（进度已保存）`;
       } else {
         document.getElementById("paperPauseBtn").textContent = "⏸ 暂停";
         runPaperStep();
@@ -3352,13 +3655,29 @@ const WANGLU_GROUPS = [{"id": "g3", "title": "第 3 章 · 核心名词库 (10�
       URL.revokeObjectURL(a.href);
     };
 
+    window.addEventListener("beforeunload", () => {
+      saveTypingProgress(false);
+      if (paperRunning || paperPaused) savePaperProgress();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        saveTypingProgress(false);
+        if (paperRunning || paperPaused) savePaperProgress();
+      }
+    });
+
     // Init
     initTheme();
     loadVoices();
     if ("speechSynthesis" in window && window.speechSynthesis.onvoiceschanged !== undefined) {
       window.speechSynthesis.onvoiceschanged = loadVoices;
     }
-    selectChapter("ch1");
+    const validModes = ["typing", "paper", "review", "browse"];
+    const initChapter = getChapterMeta(state.lastChapterId) ? state.lastChapterId : "ch1";
+    const initMode = validModes.includes(state.lastMode) ? state.lastMode : "typing";
+    activeChapterId = initChapter;
+    renderSidebar();
+    setMode(initMode);
   </script>
 </body>
 </html>
